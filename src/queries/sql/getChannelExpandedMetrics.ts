@@ -1,6 +1,7 @@
 import clickhouse from '@/lib/clickhouse';
 import {
   EMAIL_DOMAINS,
+  EVENT_TYPE,
   LLM_DOMAINS,
   PAID_AD_PARAMS,
   SEARCH_DOMAINS,
@@ -47,6 +48,10 @@ async function relationalQuery(
       ...filters,
       websiteId,
     });
+  const bounceQuery =
+    filters.excludeBounce !== true
+      ? `sum(case when visit_stats.c = 1 and visit_stats.has_custom_event = 0 then 1 else 0 end) as "bounces",`
+      : '0 as "bounces",';
 
   return rawQuery(
     `
@@ -63,13 +68,14 @@ async function relationalQuery(
             website_event.visit_id,
             website_event.hostname,
             website_event.event_id,
+            website_event.event_type,
             website_event.created_at
         from website_event
         ${cohortQuery}
         ${excludeBounceQuery}
         ${joinSessionQuery}
         where website_event.website_id = {{websiteId::uuid}}
-          and website_event.event_type NOT IN (2, 5)
+          and website_event.event_type != ${EVENT_TYPE.performance}
           ${dateQuery}
           ${filterQuery}),
   
@@ -91,6 +97,7 @@ async function relationalQuery(
             session_id,
             visit_id,
             event_id,
+            event_type,
             created_at
         from prefix),
 
@@ -109,6 +116,7 @@ async function relationalQuery(
               order by case when name != '' then 0 else 1 end, created_at, event_id
             ) as row_num
           from channels
+          where event_type != ${EVENT_TYPE.customEvent}
         ) as ranked_channels
         where row_num = 1),
 
@@ -116,29 +124,31 @@ async function relationalQuery(
         select
           session_id,
           visit_id,
-          count(*) as c,
+          sum(case when event_type NOT IN (2, 5) then 1 else 0 end) as c,
           min(created_at) as min_time,
-          max(created_at) as max_time
+          max(created_at) as max_time,
+          max(case when event_type = ${EVENT_TYPE.customEvent} then 1 else 0 end) as has_custom_event
         from prefix
-        group by session_id, visit_id)
-  
+        group by session_id, visit_id
+        having sum(case when event_type NOT IN (2, 5) then 1 else 0 end) > 0)
+
       select
         visit_channels.name,
         sum(visit_stats.c) as "pageviews",
         count(distinct visit_stats.session_id) as "visitors",
         count(distinct visit_stats.visit_id) as "visits",
-        sum(case when visit_stats.c = 1 then 1 else 0 end) as "bounces",
+        ${bounceQuery}
         sum(${getTimestampDiffSQL('visit_stats.min_time', 'visit_stats.max_time')}) as "totaltime"
       from visit_stats
       join visit_channels
         on visit_channels.session_id = visit_stats.session_id
         and visit_channels.visit_id = visit_stats.visit_id
-      group by visit_channels.name 
+      group by visit_channels.name
       order by visitors desc, visits desc
       `,
     queryParams,
     FUNCTION_NAME,
-  ).then(results => results.map(item => ({ ...item, y: Number(item.y) })));
+  );
 }
 
 async function clickhouseQuery(
@@ -150,6 +160,10 @@ async function clickhouseQuery(
     ...filters,
     websiteId,
   });
+  const bounceQuery =
+    filters.excludeBounce !== true
+      ? `sumIf(1, t.c = 1 and t.has_custom_event = 0) as "bounces",`
+      : '0 as "bounces",';
 
   return rawQuery(
     `
@@ -158,16 +172,17 @@ async function clickhouseQuery(
       sum(t.c) as "pageviews",
       uniq(t.session_id) as "visitors",
       uniq(t.visit_id) as "visits",
-      sum(if(t.c = 1, 1, 0)) as "bounces",
+      ${bounceQuery}
       sum(max_time-min_time) as "totaltime"
     from (
       select
         session_id,
         visit_id,
-        coalesce(nullIf(argMin(name, tuple(if(name != '', 0, 1), created_at, event_id)), ''), 'direct') as name,
-        count(*) c,
+        coalesce(nullIf(argMinIf(name, tuple(if(name != '', 0, 1), created_at, event_id), event_type != ${EVENT_TYPE.customEvent}), ''), 'direct') as name,
+        sumIf(1, event_type NOT IN (2, 5)) c,
         min(created_at) min_time,
-        max(created_at) max_time
+        max(created_at) max_time,
+        max(if(event_type = ${EVENT_TYPE.customEvent}, 1, 0)) has_custom_event
       from (
         select
         case when multiSearchAny(lower(utm_medium), ['cp', 'ppc', 'retargeting', 'paid']) != 0 then 'paid' else 'organic' end prefix,
@@ -202,18 +217,20 @@ async function clickhouseQuery(
         session_id,
         visit_id,
         event_id,
+        event_type,
         created_at
         from website_event
         ${cohortQuery}
         ${excludeBounceQuery}
         where website_id = {websiteId:UUID}
           and created_at between {startDate:DateTime64} and {endDate:DateTime64}
-          and event_type NOT IN (2, 5)
+          and event_type != ${EVENT_TYPE.performance}
           ${filterQuery}
       )
       group by session_id, visit_id
+      having c > 0
     ) as t
-    group by name 
+    group by name
     order by visitors desc, visits desc;
     `,
     queryParams,
@@ -222,9 +239,16 @@ async function clickhouseQuery(
 }
 
 function toClickHouseStringArray(arr: string[]): string {
-  return arr.map(p => `'${p.replace(/'/g, "\\'")}'`).join(', ');
+  // Escape backslashes first, then single quotes, for ClickHouse string literals.
+  return arr.map(p => `'${p.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`).join(', ');
+}
+
+function escapePostgresLikeValue(val: string) {
+  // Escape LIKE wildcards/backslashes so the value is matched literally, then
+  // escape single quotes for the surrounding SQL string literal.
+  return val.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_').replace(/'/g, "''");
 }
 
 function toPostgresPositionClause(column: string, arr: string[]) {
-  return arr.map(val => `${column} ilike '%${val.replace(/'/g, "''")}%'`).join(' OR\n  ');
+  return arr.map(val => `${column} ilike '%${escapePostgresLikeValue(val)}%'`).join(' OR\n  ');
 }
